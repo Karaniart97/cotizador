@@ -152,6 +152,21 @@
 var API = 'https://script.google.com/macros/s/AKfycbx0QGK-MCX2ghjIoHWT3cxSivc53Kzxlxvamd92_n5fk2YspGCRnQy0RlG3A163gshkbA/exec';
 // ============================================================
 
+var VERSION = '2026-12-10';
+// Cualquier error no previsto se muestra en pantalla (con su detalle) en lugar de dejarla en blanco.
+function errorVisible(msg) {
+  try {
+    var app = document.getElementById('app'); if (!app) return;
+    var pie = document.getElementById('pie'); if (pie) pie.hidden = true;
+    app.innerHTML = '<h1>Algo falló</h1><p class="nota">Vuelve a intentar. Si se repite, toma captura de esta pantalla y mándasela a tu asesor.</p>' +
+      '<p class="nota" style="font-family:monospace;font-size:12px;word-break:break-word">' + String(msg).replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }) +
+      '<br>v' + VERSION + ' · ' + navigator.userAgent.replace(/[<>]/g, '') + '</p>' +
+      '<button class="btn btn-p" onclick="location.reload()">Volver a intentar</button>';
+  } catch (e) {}
+}
+window.onerror = function (m, src, l, c) { errorVisible(m + (l ? ' (línea ' + l + ':' + (c || 0) + ')' : '')); };
+window.addEventListener('unhandledrejection', function (e) { errorVisible(e && e.reason && e.reason.message ? e.reason.message : e && e.reason); });
+
 var P = (function () {
   var q = new URLSearchParams(location.search);
   function limpia(s) { return String(s || '').toUpperCase().replace(/[<>\\]/g, '').trim().slice(0, 80); }
@@ -181,21 +196,39 @@ function titulo(s) { return String(s || '').toLowerCase().replace(/(^|\s)\S/g, f
 function llamar(fn) {
   var args = [].slice.call(arguments, 1);
   var esGuardar = fn === 'guardarCotizacion' || fn === 'cambiarEstatus';
-  var req = esGuardar
-    ? fetch(API, { method: 'POST', credentials: 'omit', redirect: 'follow',
-                   headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                   body: JSON.stringify({ fn: fn, args: args }) })
-    : fetch(API + '?api=' + encodeURIComponent(fn) + '&args=' + encodeURIComponent(JSON.stringify(args)),
-            { credentials: 'omit', redirect: 'follow' });
-  return req
-    .then(function (r) {
+  function intento(n) {
+    var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, esGuardar ? 60000 : 30000);
+    var opts = { credentials: 'omit', redirect: 'follow', cache: 'no-store' };
+    if (ctl) opts.signal = ctl.signal;
+    var url = API;
+    if (esGuardar) {
+      opts.method = 'POST';
+      opts.headers = { 'Content-Type': 'text/plain;charset=utf-8' };
+      opts.body = JSON.stringify({ fn: fn, args: args });
+    } else {
+      url = API + '?api=' + encodeURIComponent(fn) + '&args=' + encodeURIComponent(JSON.stringify(args)) + '&_=' + Date.now();
+    }
+    return fetch(url, opts).then(function (r) {
+      clearTimeout(timer);
       if (!r.ok) throw new Error('El servidor respondió ' + r.status + '. Intenta de nuevo en un momento.');
-      return r.json();
-    }, function () { throw new Error('Sin conexión con el servidor. Revisa tu internet e intenta de nuevo.'); })
-    .then(function (j) {
+      return r.text();
+    }, function (e) {
+      clearTimeout(timer);
+      // Solo las lecturas se reintentan solas: un guardado repetido podría duplicar el folio.
+      if (!esGuardar && n < 1) return intento(n + 1);
+      throw new Error(e && e.name === 'AbortError'
+        ? 'El servidor tardó demasiado en responder. Revisa tu conexión e intenta de nuevo.'
+        : 'Sin conexión con el servidor. Revisa tu internet e intenta de nuevo.');
+    }).then(function (t) {
+      if (typeof t !== 'string') return t;
+      var j;
+      try { j = JSON.parse(t); } catch (e) { throw new Error('Respuesta inesperada del servidor. Intenta de nuevo en un momento.'); }
       if (!j || !j.ok) throw new Error((j && j.error) || 'Respuesta inválida del servidor.');
       return j.val;
     });
+  }
+  return intento(0);
 }
 var tTimer;
 function aviso(msg) { var t = $('toast'); t.textContent = msg; t.hidden = false; clearTimeout(tTimer); tTimer = setTimeout(function () { t.hidden = true; }, 3200); }
@@ -441,8 +474,24 @@ function vistaElegir() {
 // Canva abre cada foto en una pestaña nueva. Para no acumular pestañas, "Catálogo" cierra esta
 // pestaña y el cliente queda en la del catálogo, en la página donde iba. El carrito ya está guardado.
 // Si el navegador no deja cerrarla (p. ej. se abrió el link escribiéndolo), abre el catálogo aquí mismo.
+// iPhone/iPad y navegadores dentro de apps (WhatsApp, Instagram, Facebook): window.close() no cierra la
+// pestaña y puede dejar la vista en blanco. Ahí nunca se cierra: se regresa en el historial si el catálogo
+// se abrió en esta misma pestaña, o se abre el catálogo aquí mismo.
+var ES_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+var EN_APP = /FBAN|FBAV|Instagram|WhatsApp|Line\/|MicroMessenger|Snapchat|TikTok/i.test(navigator.userAgent);
 function volverCatalogo(url) {
   guardarCarrito();
+  if (ES_IOS || EN_APP) {
+    var vieneDelCatalogo = false;
+    try { vieneDelCatalogo = !!document.referrer && document.referrer.split('/')[2] === url.split('/')[2]; } catch (e) {}
+    if (vieneDelCatalogo && history.length > 1) {
+      history.back();
+      setTimeout(function () { if (document.visibilityState !== 'hidden') location.href = url; }, 700);
+    } else {
+      location.href = url;
+    }
+    return;
+  }
   try { window.close(); } catch (e) {}
   setTimeout(function () { if (!window.closed) location.href = url; }, 400);
 }
@@ -574,6 +623,10 @@ window.addEventListener('storage', function (e) {
   if (e.key !== 'kc_cart' || !S.ini) return;
   S.cart = LS.get('kc_cart') || {};
   if (S.vista === 'modelo' || S.vista === 'carrito') pintar(); else pintarTop();
+});
+
+window.addEventListener('pageshow', function (e) {
+  if (e.persisted && S.ini) { S.cart = LS.get('kc_cart') || {}; if (S.vista === 'modelo' || S.vista === 'carrito') pintar(); else pintarTop(); }
 });
 
 iniciar();
